@@ -16,14 +16,17 @@ from pypdf import PdfReader
 
 load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = Path(os.getenv("DATABASE_PATH", str(BASE_DIR / "echo_ai.db")))
+DATABASE_URL = os.getenv("DATABASE_URL", "")  # Postgres; SQLite is used when empty
+# Vercel only allows writes to /tmp, and files there are temporary.
+DEFAULT_DB = "/tmp/echo_ai.db" if os.getenv("VERCEL") else str(BASE_DIR / "echo_ai.db")
+DB_PATH = Path(os.getenv("DATABASE_PATH", DEFAULT_DB))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 API_KEY = os.getenv("GEMINI_API_KEY", "")
 client = genai.Client(api_key=API_KEY) if API_KEY else None
 
 app = FastAPI(title="ECHO AI API", version="1.0.0")
-origins = [x.strip() for x in os.getenv("FRONTEND_ORIGIN", "http://localhost:5173,http://127.0.0.1:5173").split(",") if x.strip()]
+origins = [x.strip().rstrip("/") for x in os.getenv("FRONTEND_ORIGIN", "http://localhost:5173,http://127.0.0.1:5173").split(",") if x.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 
@@ -31,16 +34,47 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def db() -> sqlite3.Connection:
+class PostgresDB:
+    """Lets the SQLite-style queries below (with ? placeholders) run on Postgres."""
+
+    def __init__(self) -> None:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        self.con = psycopg.connect(DATABASE_URL, row_factory=dict_row, prepare_threshold=None)
+
+    def __enter__(self) -> "PostgresDB":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            if exc_type is None:
+                self.con.commit()
+            else:
+                self.con.rollback()
+        finally:
+            self.con.close()
+
+    def execute(self, sql: str, params: tuple = ()) -> Any:
+        return self.con.execute(sql.replace("?", "%s"), params)
+
+    def commit(self) -> None:
+        self.con.commit()
+
+
+def db() -> Any:
+    if DATABASE_URL:
+        return PostgresDB()
     con = sqlite3.connect(DB_PATH)
     con.row_factory = sqlite3.Row
     return con
 
 
 def init_db() -> None:
+    id_type = "BIGSERIAL PRIMARY KEY" if DATABASE_URL else "INTEGER PRIMARY KEY AUTOINCREMENT"
     with db() as con:
-        con.execute("""CREATE TABLE IF NOT EXISTS conversations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+        con.execute(f"""CREATE TABLE IF NOT EXISTS conversations (
+            id {id_type},
             owner_id TEXT NOT NULL,
             title TEXT NOT NULL DEFAULT 'New conversation',
             document_name TEXT,
@@ -48,8 +82,8 @@ def init_db() -> None:
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )""")
-        con.execute("""CREATE TABLE IF NOT EXISTS messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+        con.execute(f"""CREATE TABLE IF NOT EXISTS messages (
+            id {id_type},
             conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
             role TEXT NOT NULL,
             content TEXT NOT NULL,
@@ -112,7 +146,7 @@ def root() -> dict[str, str]:
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"status": "ok", "gemini_configured": bool(API_KEY), "model": MODEL}
+    return {"status": "ok", "gemini_configured": bool(API_KEY), "model": MODEL, "database": "postgres" if DATABASE_URL else "sqlite"}
 
 
 @app.get("/api/conversations")
@@ -126,9 +160,8 @@ def list_conversations(owner_id: str) -> list[dict[str, Any]]:
 def create_conversation(body: CreateConversation) -> dict[str, Any]:
     stamp = now_iso()
     with db() as con:
-        cur = con.execute("INSERT INTO conversations(owner_id,title,created_at,updated_at) VALUES(?,?,?,?)", (body.owner_id, body.title.strip() or "New conversation", stamp, stamp))
+        row = con.execute("INSERT INTO conversations(owner_id,title,created_at,updated_at) VALUES(?,?,?,?) RETURNING id,title,created_at", (body.owner_id, body.title.strip() or "New conversation", stamp, stamp)).fetchone()
         con.commit()
-        row = con.execute("SELECT id,title,created_at FROM conversations WHERE id=?", (cur.lastrowid,)).fetchone()
     return dict(row)
 
 
@@ -175,8 +208,8 @@ async def upload_pdf(conversation_id: int, owner_id: str = Form(...), file: Uplo
     if not filename.lower().endswith(".pdf") and file.content_type != "application/pdf":
         raise HTTPException(status_code=415, detail="Only PDF files are supported.")
     raw = await file.read()
-    if len(raw) > 15 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="PDF is too large. Maximum upload size is 15 MB.")
+    if len(raw) > 4 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="PDF is too large. Maximum upload size is 4 MB.")
     if not raw.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="The uploaded file does not appear to be a valid PDF.")
     try:

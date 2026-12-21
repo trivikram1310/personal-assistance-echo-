@@ -4,3 +4,4 @@ google-genai>=1.11.0
 pypdf>=5.4.0
 python-multipart>=0.0.20
 python-dotenv>=1.0.1
+psycopg[binary]>=3.2
