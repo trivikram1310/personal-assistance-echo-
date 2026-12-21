@@ -1,6 +1,6 @@
 export type Chat = { id: number; title: string; created_at: string };
 export type Message = { id?: number; role: 'user' | 'assistant'; content: string; created_at?: string };
-const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
+const API = (import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '' : 'http://127.0.0.1:8000')).replace(/\/+$/, '');
 const ownerId = (() => {
   const key = 'echo-owner-id';
   let id = localStorage.getItem(key);
